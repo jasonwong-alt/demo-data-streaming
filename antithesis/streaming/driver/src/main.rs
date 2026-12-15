@@ -1133,8 +1133,8 @@ impl Shared {
     /// consumed. Each missing record says whether it is in Kafka and whether
     /// its consumer group committed past it, which tells "lost by Kafka" from
     /// "lost by the consumer".
-    fn check_lost(&self, audit_caught_up: bool) {
-        let Ok(missing) = self.produced_not_consumed() else {
+    fn check_lost(&self, audit_caught_up: bool, cutoff: Option<i64>) {
+        let Ok(missing) = self.produced_not_consumed(cutoff) else {
             return;
         };
         let committed: Vec<Option<i64>> = {
@@ -1164,6 +1164,8 @@ impl Shared {
             .iter()
             .partition(|(_, t)| t.as_deref().is_some_and(|t| t.starts_with("/exactly_once")));
         let ctx = json!({"audit_caught_up": audit_caught_up,
+                         "produced_seq_cutoff": cutoff,
+                         "produce_in_flight": self.produce_in_flight.load(Ordering::SeqCst),
                          "committed": {"bankEO (group 2)": committed[0], "bankAO (group 1)": committed[1]},
                          "audit_records": {"bankEO": audit.len(0), "bankAO": audit.len(1)}});
         assert_always!(
@@ -1323,7 +1325,7 @@ impl Shared {
                     ));
                 }
             }
-            if remaining == 0 {
+            if remaining == 0 && self.produce_in_flight.load(Ordering::SeqCst) == 0 {
                 break;
             }
             std::thread::sleep(Duration::from_secs(1));
@@ -1331,6 +1333,28 @@ impl Shared {
     }
 
     /// Waits for outstanding consume requests to return, up to `limit`.
+    /// Waits for produce requests already sent. A request marks its rows
+    /// produced only after its Kafka commit, so a drain that starts before
+    /// it finishes sees no work and the rows look lost (D1).
+    fn wait_produces(&self, limit: Duration) -> bool {
+        let end = Instant::now() + limit;
+        while self.produce_in_flight.load(Ordering::SeqCst) > 0 {
+            if Instant::now() > end {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        true
+    }
+    /// The highest `produced_seq` so far. Rows marked produced after the drain
+    /// ends, by a request stuck past `wait_produces`, never had a chance to be
+    /// drained, so the loss check leaves them out.
+    fn produced_cutoff(&self) -> Result<i64, String> {
+        self.pg.with(|c| {
+            c.query_one("SELECT COALESCE(MAX(produced_seq), 0) FROM producer", &[])
+                .map(|r| r.get::<_, i64>(0))
+        })
+    }
     fn wait_consumes(&self, limit: Duration) -> bool {
         let end = Instant::now() + limit;
         while self.consume_in_flight.load(Ordering::SeqCst) > 0 {
@@ -1441,12 +1465,19 @@ impl Shared {
         }
     }
 
-    fn produced_not_consumed(&self) -> Result<Vec<(i32, Option<String>)>, String> {
+    /// Rows marked produced and never consumed. With a cutoff, only rows
+    /// marked by then count.
+    fn produced_not_consumed(
+        &self,
+        cutoff: Option<i64>,
+    ) -> Result<Vec<(i32, Option<String>)>, String> {
         self.pg.with(|c| {
             c.query(
                 "SELECT id, producer_type FROM producer
-                 WHERE produced_timestamp IS NOT NULL AND consumed_timestamp IS NULL ORDER BY id",
-                &[],
+                 WHERE produced_timestamp IS NOT NULL AND consumed_timestamp IS NULL
+                   AND ($1::BIGINT IS NULL OR produced_seq IS NULL OR produced_seq <= $1)
+                 ORDER BY id",
+                &[&cutoff],
             )
             .map(|rows| rows.iter().map(|r| (r.get(0), r.get(1))).collect())
         })
@@ -1479,8 +1510,17 @@ impl Shared {
             &json!({"not_serving": down})
         );
         if down.is_empty() {
-            // Producing has stopped. Read everything left on both topics, then
-            // check every guarantee in the quiet system.
+            // Producing has stopped, but requests already sent may still mark
+            // rows produced. Let them finish (bounded: a stuck producer is L2's
+            // to report), then read everything left on both topics and check
+            // every guarantee in the quiet system.
+            let produces_done = self.wait_produces(REQUEST_BOUND);
+            if !produces_done {
+                log(format!(
+                    "eventually: {} produce requests still outstanding after {REQUEST_BOUND:?}; draining anyway",
+                    self.produce_in_flight.load(Ordering::SeqCst)
+                ));
+            }
             let left: Vec<i64> = CONSUME_MODES
                 .iter()
                 .map(|m| self.unconsumed(m).unwrap_or(0))
@@ -1491,11 +1531,12 @@ impl Shared {
                 &json!({"bankEO": left[0], "bankAO": left[1]})
             );
             self.drain();
+            let cutoff = self.produced_cutoff().ok();
             // A consume request records each record before it applies it, so
             // let outstanding requests finish before reading balances.
             let consumes_done = self.wait_consumes(DRAIN_WINDOW);
             let caught_up = self.audit_catch_up();
-            self.check_lost(caught_up);
+            self.check_lost(caught_up, cutoff);
             self.check_exactly_once();
             self.check_audit_dupes();
             self.check_order();

@@ -441,6 +441,14 @@ Implementation choices made while writing the driver:
   asks for at most `min(unconsumed rows, records the audit consumer has seen
   at or after the group's committed offset)`. That keeps a lost record from
   turning into a blocked consumer that the driver caused.
+- **The drain waits for produce requests in flight (D1).** A produce request
+  marks its rows produced only after its Kafka commit, so a drain that starts
+  while one is still running sees nothing left, and the rows look lost when
+  the request finishes. Before draining, the driver waits up to 60 s
+  (`REQUEST_BOUND`) for produce requests to finish, and the drain doesn't stop
+  while one is in flight. S3a, S3b and S3 judge only rows marked produced
+  before the drain ended (`produced_seq` at most the cutoff taken then), so a
+  request stuck past the wait (L2's to report) can't turn into a false loss.
 - **Rebalance detection** watches each group's state and member list with
   `ListGroups`. The coordinator isn't visible to the client library, so the
   assertion is `a consumer group rebalances`.

@@ -212,7 +212,7 @@ Findings 5 and 8 didn't occur (L4 passed).
 
 ### Driver bugs found by the run
 
-- **D1. The drain ignores produce requests still in flight.** `eventually()`
+- **D1 (fixed on `fix/properties-v1`). The drain ignores produce requests still in flight.** `eventually()`
   stops new produces, but a request already sent marks its rows produced
   only after the Kafka commit. The drain counts unconsumed rows, sees 0 and
   ends at once. The in-flight request then marks its rows, and `check_lost`
