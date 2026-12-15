@@ -3,10 +3,15 @@
 SUT bugs the new workload surfaces. The failing guarantee properties are the
 demo's intended bugs; this file records the evidence for each.
 
-**Latest run (properties-v1 driver):** 30cb1b38530d39c068be18328750e3eb-68-21,
-tenant amber-tiger, commit baa6e2d, 12 compute hours, `high_availability`
-faults. See "Run on the properties-v1 driver" at the end: findings 1, 2 and
-6 reproduced, new finding 9, and two driver bugs (D1, D2) to fix first.
+**Latest run (properties-v1 driver, D1 and D2 fixed):**
+41979ec681bfdd8ca4709edb51b64ea5-68-21, tenant amber-tiger, commit 2df58da,
+12 compute hours, `high_availability` faults. See "Run with D1 and D2 fixed"
+at the end: D1's false losses are gone, the log limit no longer trips,
+findings 1, 2 and 8 reproduced.
+
+**Run before:** 30cb1b38530d39c068be18328750e3eb-68-21 (commit baa6e2d), see
+"Run on the properties-v1 driver": findings 1, 2 and 6 reproduced, new
+finding 9, and two driver bugs (D1, D2).
 
 **Previous run:** 8ff1d6f953a5adee728d54ae398cfbea-67-26 (24 compute hours,
 [report](https://public.antithesis.com/report/bAgXAqQuOrTfdtBzkrXPdtYx/a3U6991sq_6EoO0SHEXengQGhlACRE5MaQIEOu_yUQ8.html)).
@@ -225,3 +230,43 @@ Findings 5 and 8 didn't occur (L4 passed).
   waits the full 60 s bound, so the timeline often ends before L3 runs. In
   the vtime 314 timeline the consumer was stuck in finding 6 and L3 never got
   to check it. Fix: run the L2 and L3 requests concurrently, or L3 first.
+
+## Run with D1 and D2 fixed (41979ec681bfdd8ca4709edb51b64ea5-68-21)
+
+12 compute hours on standard, `high_availability`, exclusions
+`^(driver|state-tracker)$`, commit 2df58da (D1, D2, Kafka at WARN). Launched
+without `--test-name`, so it isn't grouped under
+`demo-data-streaming-exedev-test`.
+
+| Property | Result | Cause |
+|---|---|---|
+| S1, S1k, S2, S2k, S4, S5, S6, B2m, L1, L4 | pass | — |
+| S3a, S3b, S3 | pass 18 each | D1 fixed: no false losses |
+| L3 `exactly_once_pass_through_consumer` | pass 19 | D2 fixed: runs before the drain |
+| L3 `atleast_once_pass_through_consumer` | pass 6 | often deferred (nothing waiting on bankAO), then skipped after L2 because L2 hangs (finding 1) |
+| `Logging output was limited` | pass | Kafka at WARN |
+| B1 `Final total equals expected total` | **fail** 45 | finding 2: every deficit a whole multiple of 1000 (1000 to 22000) |
+| B2 `produced ibans match ibans in dynamo` | **fail** 24 | finding 2 |
+| B4 `each account's balance matches …` | **fail** 11 | finding 2: every account short by exactly 1000 |
+| L2 produce ×4 modes | **fail** 4–21 each | finding 1: e.g. input hash 6323072752809250141, `exactly_once_batch` initialises 0.5 s after `exactly_once_single` and fences it; the L2 record (id 22) is retried every second until the 63 s timeout |
+| `container: kafka-1, exit code: 1` | **fail** 1 | finding 8, new trigger (below) |
+
+Instrumentation: all four modules (producer, consumer, driver, Kafka)
+instrumented with symbols.
+
+§8 check: findings 1, 2 and 8 caught. Not seen this run: finding 6 (S3a
+passed), finding 7 (S1 and S1k passed again, though the window was reached
+27 times) and finding 9 (every B4 shortfall is exactly 1000).
+
+**Finding 8, new trigger.** Input hash 6015167280980297128: kafka-1 was
+killed at vtime 99.06, restarted at 120.31 under network faults (a `clog`
+at 120.81), and at 122.55 logged `Encountered fatal fault: Unhandled fault
+in MetadataLoader#installPublishers` (`NullPointerException ... "newPublisher"
+is null`), exiting with code 1 at 122.88. The injector's `stop` on kafka-1
+is at 122.89, after the crash, so no stop landed during this startup. The
+crash can follow a restart alone. With Kafka at WARN, the INFO lines of
+that startup aren't in the log.
+
+**Coverage gap left by D2.** At-least-once L3 needs a record waiting on
+bankAO before the drain; when there is none it waits for L2's records, and
+under finding 1 L2 often produces none. Exactly-once L3 is covered.
