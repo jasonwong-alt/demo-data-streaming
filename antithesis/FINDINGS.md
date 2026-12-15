@@ -201,7 +201,7 @@ container exits, instrumentation of every component.
 | S3a `no exactly-once record is lost` | **fail** 6 | D1 (5 of 6); finding 6 (1 of 6, vtime 314) |
 | S3b `no at-least-once record is lost` | **fail** 3 | D1 (all 3) |
 | S3 (old combined message) | **fail** 8 | D1 |
-| `Logging output was limited` | **fail** | 2.2 GB of output, mostly Kafka INFO logs and the consumer's once-a-second retry lines |
+| `Logging output was limited` | **fail** | 2.2 GB of output, mostly Kafka INFO logs and the consumer's once-a-second retry lines (Kafka now logs at WARN in this workload) |
 
 All 10 new exploration assertions were reached.
 
