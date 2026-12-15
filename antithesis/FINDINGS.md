@@ -3,7 +3,12 @@
 SUT bugs the new workload surfaces. The failing guarantee properties are the
 demo's intended bugs; this file records the evidence for each.
 
-**Latest run:** 8ff1d6f953a5adee728d54ae398cfbea-67-26 (24 compute hours,
+**Latest run (properties-v1 driver):** 30cb1b38530d39c068be18328750e3eb-68-21,
+tenant amber-tiger, commit baa6e2d, 12 compute hours, `high_availability`
+faults. See "Run on the properties-v1 driver" at the end: findings 1, 2 and
+6 reproduced, new finding 9, and two driver bugs (D1, D2) to fix first.
+
+**Previous run:** 8ff1d6f953a5adee728d54ae398cfbea-67-26 (24 compute hours,
 [report](https://public.antithesis.com/report/bAgXAqQuOrTfdtBzkrXPdtYx/a3U6991sq_6EoO0SHEXengQGhlACRE5MaQIEOu_yUQ8.html)).
 Failing: `Final total equals expected total` and `produced ibans match ibans
 in dynamo` (finding 2), `Produced data matches consumed data after 30s ...`
@@ -157,3 +162,66 @@ container exits, instrumentation of every component.
   null`, or the same in `MetadataLoader#installPublishers`, when a `stop`
   lands while the broker is still starting. A Kafka bug, deliberately not
   worked around.
+
+## 9. The consumer drops records when DynamoDB is unreachable
+
+- **Seen:** run 30cb1b38530d39c068be18328750e3eb-68-21, `each account's
+  balance matches the records consumed` (B4) at vtime 115.57: 11 funded
+  accounts missing from DynamoDB entirely, and others short by the transfers
+  that never landed. The state-tracker marks every one of those records
+  consumed.
+- **Timeline:** `ddb` was killed at vtime 43 and restarted at 63. In between,
+  consume requests still returned 200. The consumer logged `dynamodb: fatal:
+  non-retryable error encountered: dispatch failure` 20 times and `dynamodb:
+  fatal error encountered: dispatch failure` 8 times, and moved on.
+- **Cause:** `workload/consumer/consumer/src/main.rs` `is_retryable_error`
+  matches substrings of the error text and lists only throttling and server
+  errors. A connection failure (`dispatch failure`) isn't on the list, so the
+  record is dropped. The consumer has already committed the offset and marked
+  the row consumed, so nothing redelivers it. This is the B3 risk ("retry
+  classification") in `docs/properties-v1.md` §3, caught by B4 at T1.
+- **Fix:** treat dispatch, timeout and I/O errors as retryable (match the
+  `SdkError` variant, not the Display text), and apply to DynamoDB before
+  committing the offset and marking the row.
+
+## Run on the properties-v1 driver (30cb1b38530d39c068be18328750e3eb-68-21)
+
+12 compute hours on standard, `high_availability`, exclusions
+`^(driver|state-tracker)$`. 15 timelines reached the final check (`eventually`),
+5 of them ran it to the end.
+
+| Property | Result | Cause |
+|---|---|---|
+| S1, S1k, S2, S2k, S4, S5, S6, B2m, L1, L4 | pass | — |
+| L3 (both modes), L2 `atleast_once_batch` | pass | L3 ran in only 5 timelines (D2) |
+| B1 `Final total equals expected total` | **fail** 27 | finding 2: deficits are whole multiples of 1000 |
+| B2 `produced ibans match ibans in dynamo` | **fail** 18 | finding 2 |
+| B4 `each account's balance matches …` | **fail** 3 | finding 2 (36 accounts short by exactly 1000) and finding 9 |
+| L2 produce ×3 modes | **fail** 4–5 each | finding 1: producer logs `fenced`; two requests stuck in flight hold the service-wide lock, so other modes time out too |
+| S3a `no exactly-once record is lost` | **fail** 6 | D1 (5 of 6); finding 6 (1 of 6, vtime 314) |
+| S3b `no at-least-once record is lost` | **fail** 3 | D1 (all 3) |
+| S3 (old combined message) | **fail** 8 | D1 |
+| `Logging output was limited` | **fail** | 2.2 GB of output, mostly Kafka INFO logs and the consumer's once-a-second retry lines |
+
+All 10 new exploration assertions were reached.
+
+§8 check: findings 1, 2 and 6 were caught. Finding 7 (duplicate after a
+producer stop) wasn't: S1 and S1k passed, though the run did reach the
+window (`a record is in Kafka while its row is still unproduced`, 41 times).
+Findings 5 and 8 didn't occur (L4 passed).
+
+### Driver bugs found by the run
+
+- **D1. The drain ignores produce requests still in flight.** `eventually()`
+  stops new produces, but a request already sent marks its rows produced
+  only after the Kafka commit. The drain counts unconsumed rows, sees 0 and
+  ends at once. The in-flight request then marks its rows, and `check_lost`
+  reports them as lost. Every such failure had both groups' committed offset
+  at 0 and the records present in Kafka, 3–11 s into the workload. Fix: wait
+  (bounded) for `produce_in_flight == 0` before draining, and count records
+  the audit consumer sees past each group's committed offset, not only
+  Postgres rows.
+- **D2. L3 runs after the four L2 requests.** Under finding 1 each L2 request
+  waits the full 60 s bound, so the timeline often ends before L3 runs. In
+  the vtime 314 timeline the consumer was stuck in finding 6 and L3 never got
+  to check it. Fix: run the L2 and L3 requests concurrently, or L3 first.
