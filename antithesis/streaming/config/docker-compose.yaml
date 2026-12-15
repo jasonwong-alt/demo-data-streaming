@@ -1,3 +1,27 @@
+# Kafka logs WARN and above, to stdout. At INFO its logs filled most of the
+# 2.2 GB that hit Antithesis's output limit. Kafka 4.3 takes no log-level
+# variable and pins several loggers to INFO in its own config, so each broker
+# writes this config at start (KAFKA_LOG4J_OPTS points to it) and then runs
+# the image's usual command. The image is unchanged.
+x-kafka-warn-command: &kafka-warn-command
+  - sh
+  - -c
+  - |
+    cat > /tmp/log4j2-warn.yaml <<'EOF'
+    Configuration:
+      Appenders:
+        Console:
+          name: STDOUT
+          PatternLayout:
+            pattern: "[%d] %p %m (%c)%n"
+      Loggers:
+        Root:
+          level: WARN
+          AppenderRef:
+            - ref: STDOUT
+    EOF
+    exec /etc/kafka/docker/run
+
 services:
   kafka-1:
     image: kafka:latest
@@ -17,7 +41,8 @@ services:
       KAFKA_CONTROLLER_QUORUM_VOTERS: "1@kafka-1:9093,2@kafka-2:9093,3@kafka-3:9093"
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
       KAFKA_INITIAL_BROKER_REGISTRATION_TIMEOUT_MS: 3600000
-      KAFKA_LOG4J_OPTS: "-Dlog4j2.configurationFile=/etc/kafka/docker/log4j2-warn.yaml"
+      KAFKA_LOG4J_OPTS: "-Dlog4j2.configurationFile=/tmp/log4j2-warn.yaml"
+    command: *kafka-warn-command
     networks:
       kafka-net:
         ipv4_address: 11.0.0.11
@@ -40,7 +65,8 @@ services:
       KAFKA_CONTROLLER_QUORUM_VOTERS: "1@kafka-1:9093,2@kafka-2:9093,3@kafka-3:9093"
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
       KAFKA_INITIAL_BROKER_REGISTRATION_TIMEOUT_MS: 3600000
-      KAFKA_LOG4J_OPTS: "-Dlog4j2.configurationFile=/etc/kafka/docker/log4j2-warn.yaml"
+      KAFKA_LOG4J_OPTS: "-Dlog4j2.configurationFile=/tmp/log4j2-warn.yaml"
+    command: *kafka-warn-command
     networks:
       kafka-net:
         ipv4_address: 11.0.0.12
@@ -63,7 +89,8 @@ services:
       KAFKA_CONTROLLER_QUORUM_VOTERS: "1@kafka-1:9093,2@kafka-2:9093,3@kafka-3:9093"
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
       KAFKA_INITIAL_BROKER_REGISTRATION_TIMEOUT_MS: 3600000
-      KAFKA_LOG4J_OPTS: "-Dlog4j2.configurationFile=/etc/kafka/docker/log4j2-warn.yaml"
+      KAFKA_LOG4J_OPTS: "-Dlog4j2.configurationFile=/tmp/log4j2-warn.yaml"
+    command: *kafka-warn-command
     networks:
       kafka-net:
         ipv4_address: 11.0.0.13

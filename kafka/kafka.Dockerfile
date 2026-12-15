@@ -4,8 +4,6 @@ RUN apt update
 RUN apt install -y build-essential gdb strace libc6 libc6-dev libc6-dbg glibc-doc manpages manpages-dev curl
 COPY --chown=root:root --from=builder /opt/kafka /opt/kafka
 COPY --chown=root:root --from=builder /etc/kafka/docker /etc/kafka/docker
-# Opt-in WARN-level logging (see the file).
-COPY --chown=root:root log4j2-warn.yaml /etc/kafka/docker/log4j2-warn.yaml
 
 # Antithesis coverage instrumentation, per
 # https://antithesis.com/docs/reference/sdk/java/how_to_build_with_sdk/
