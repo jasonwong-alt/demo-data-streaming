@@ -381,6 +381,34 @@ if they are ever touched:
    join SUT groups `1` or `2`. It also should not slow the brokers enough to
    change the bugs found. Poll it on a modest cadence.
 
+### Results (checked 2026-12-15, local `docker compose`, no Antithesis run)
+
+Method: start `antithesis/streaming/config/docker-compose.yaml` locally. The
+driver runs only its setup (`wait_ready`, schema, `create_topics`) and then
+waits for `/workload-active`, which only Antithesis creates, so no workload
+ran. Then inspect the cluster with Kafka's CLI tools in `kafka-1`.
+
+| # | Fact | Result | Verdict |
+|---|---|---|---|
+| 1 | Topic layout | Driver log: `topics ready: bankEO: 1 partition, RF=3, isr=[2, 3, 1]; bankAO: …same`. `kafka-topics.sh --describe`: both `PartitionCount: 1`, `ReplicationFactor: 3`, `min.insync.replicas=2`, ISR = all 3 | ✅ as Q6 decided |
+| 1 | Broker defaults for auto-creation | `auto.create.topics.enable=true`, `default.replication.factor=1`, `num.partitions=1`, `min.insync.replicas=1` | ⚠️ the guess was right: without the driver's setup the topics would be RF=1 |
+| 2 | Transaction state log | Created on the first transaction (one test transaction run against a scratch topic, not `bankEO`): 50 partitions, RF=3, `min.insync.replicas=2`, full ISR on all. Broker: `transaction.state.log.replication.factor=3`, `transaction.state.log.min.isr=2`, `unclean.leader.election.enable=false` | ✅ quorum survives one broker down |
+| 3 | One partition | Both topics have 1 partition | ✅ S2 and S2k hold as written |
+| 4 | Audit consumer stays out of SUT groups | Code: the audit consumers use group ids `antithesis-audit-bankEO` / `-bankAO`, `assign()` instead of `subscribe()`, no commits. The group observer uses group ids `1` and `2` but never subscribes, so it only fetches offsets and never joins. After setup, `kafka-consumer-groups.sh --list` shows no groups | ✅ by code and by the empty group list |
+| 4 | Audit consumer load | Each audit rule polls for at most 300 ms / 2000 records | ⏳ can't be measured without a workload; judge it in the first run |
+
+Follow-ups found while checking (not blocking):
+
+- **`ensure_topics` checks only the partition count and RF.** If a topic
+  already exists with `min.insync.replicas` other than 2, the driver doesn't
+  notice it. That can't happen in a fresh environment, where the driver
+  creates the topics before any produce request, but a check costs little.
+- **`__consumer_offsets` has `min.insync.replicas=1`** (RF=3). A committed
+  offset is acknowledged once the leader has it, which matters to S3a and S3b
+  only if a broker loses data it acknowledged. Unclean leader election is off,
+  so this isn't a loss path in Antithesis's fault model. Recorded so a loss
+  traced to an offset commit isn't a surprise.
+
 ## 6. Decisions (were open questions)
 
 Answered on 2026-12-14:
