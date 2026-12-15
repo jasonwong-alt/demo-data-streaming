@@ -399,10 +399,10 @@ ran. Then inspect the cluster with Kafka's CLI tools in `kafka-1`.
 
 Follow-ups found while checking (not blocking):
 
-- **`ensure_topics` checks only the partition count and RF.** If a topic
-  already exists with `min.insync.replicas` other than 2, the driver doesn't
-  notice it. That can't happen in a fresh environment, where the driver
-  creates the topics before any produce request, but a check costs little.
+- **`ensure_topics` checked only the partition count and RF.** Done: it now
+  also reads each topic's `min.insync.replicas` and logs a `WARNING` in the
+  `topics ready` line if it isn't 2. Tested locally on a fresh cluster (both
+  report 2) and with `bankEO` pre-created at 1 (warning logged).
 - **`__consumer_offsets` has `min.insync.replicas=1`** (RF=3). A committed
   offset is acknowledged once the leader has it, which matters to S3a and S3b
   only if a broker loses data it acknowledged. Unclean leader election is off,

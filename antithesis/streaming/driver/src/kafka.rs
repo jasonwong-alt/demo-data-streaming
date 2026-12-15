@@ -3,14 +3,15 @@
 //! behaves the same with or without them.
 //!
 //! - `ensure_topics` creates `bankEO` and `bankAO` at setup (1 partition,
-//!   RF=3, min.insync.replicas=2) instead of leaving them to auto-creation.
+//!   RF=3, min.insync.replicas=2) instead of leaving them to auto-creation,
+//!   and warns if either topic has another layout or min.insync.replicas.
 //! - `Audit` reads both topics from the beginning, `bankEO` with
 //!   `read_committed`, and keeps what is really in the log: which ids, at which
 //!   offsets, how many copies, and their payloads.
 //! - `Groups` reads the committed offsets and the membership of the SUT's
 //!   consumer groups (`2` reads bankEO, `1` reads bankAO).
 
-use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
+use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, ResourceSpecifier, TopicReplication};
 use rdkafka::client::DefaultClientContext;
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{BaseConsumer, Consumer};
@@ -76,6 +77,23 @@ pub fn ensure_topics(brokers: &str) -> Result<String, String> {
             ));
         } else {
             desc.push(format!("{t}: 1 partition, RF=3, isr={:?}", parts[0].isr()));
+        }
+    }
+    // A topic that already existed keeps its own min.insync.replicas, which
+    // create_topics doesn't change. With 1, acks=all means one copy.
+    let specs: Vec<ResourceSpecifier> =
+        TOPICS.iter().map(|t| ResourceSpecifier::Topic(t)).collect();
+    let configs = futures_executor::block_on(admin.describe_configs(&specs, &opts))
+        .map_err(|e| format!("describe configs: {e}"))?;
+    for (t, r) in TOPICS.iter().zip(configs) {
+        let r = r.map_err(|e| format!("describe configs {t}: {e}"))?;
+        let min_isr = r.get("min.insync.replicas").and_then(|e| e.value.clone());
+        match min_isr.as_deref() {
+            Some("2") => desc.push(format!("{t}: min.insync.replicas=2")),
+            other => desc.push(format!(
+                "WARNING {t}: min.insync.replicas={}; the properties assume 2",
+                other.unwrap_or("unknown")
+            )),
         }
     }
     Ok(desc.join("; "))
