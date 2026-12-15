@@ -267,6 +267,7 @@ is at 122.89, after the crash, so no stop landed during this startup. The
 crash can follow a restart alone. With Kafka at WARN, the INFO lines of
 that startup aren't in the log.
 
-**Coverage gap left by D2.** At-least-once L3 needs a record waiting on
+**Coverage gap left by D2 (fixed on `fix/properties-v1`: the workload's
+consume rule leaves one record per topic for L3).** At-least-once L3 needs a record waiting on
 bankAO before the drain; when there is none it waits for L2's records, and
 under finding 1 L2 often produces none. Exactly-once L3 is covered.

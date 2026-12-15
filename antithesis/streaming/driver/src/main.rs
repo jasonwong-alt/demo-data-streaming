@@ -1743,6 +1743,11 @@ impl Driver {
                 return std::thread::sleep(IDLE);
             }
         };
+        // Leave one record on the topic for L3, which runs before the drain on
+        // a record already waiting. Without it the consumer has usually caught
+        // up by the final check, and L3 falls back to L2's records, which
+        // finding 1 often stops. The drain reads the record left here.
+        let avail = avail - 1;
         if avail <= 0 {
             drop(_reserve);
             return std::thread::sleep(IDLE);

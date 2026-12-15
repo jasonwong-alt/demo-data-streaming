@@ -456,6 +456,15 @@ Implementation choices made while writing the driver:
   ordinary consume request, so the drain doesn't ask for its record and the
   replay check waits for it. A mode with nothing waiting is checked after L2,
   on the records L2 produced, as before.
+- **The workload leaves one record per topic for L3.** By the final check the
+  consumer has usually read everything, so L3 had nothing waiting and fell
+  back to L2's records, which finding 1 often stops (at-least-once L3 ran in
+  6 of 18 drained timelines in run 41979ec681bfdd8ca4709edb51b64ea5-68-21).
+  The workload's consume rule now asks for at most `available − 1`, so the
+  newest record on each topic waits for L3, and the drain reads it. L3 still
+  falls back to L2 when nothing has been produced to a topic yet. The
+  exploration assertion `the drain starts with records still on both topics`
+  is now nearly always true, so it says less than before.
 - **Rebalance detection** watches each group's state and member list with
   `ListGroups`. The coordinator isn't visible to the client library, so the
   assertion is `a consumer group rebalances`.
