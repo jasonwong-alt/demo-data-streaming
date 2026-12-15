@@ -449,6 +449,13 @@ Implementation choices made while writing the driver:
   while one is in flight. S3a, S3b and S3 judge only rows marked produced
   before the drain ended (`produced_seq` at most the cutoff taken then), so a
   request stuck past the wait (L2's to report) can't turn into a false loss.
+- **L3 runs first, before the drain (D2).** Under finding 1 each L2 request
+  can take the full 60 s, so an L3 that waited for L2's records often never
+  ran. L3 now consumes one record already waiting on each topic as soon as
+  the system has recovered, before the drain. The request counts as an
+  ordinary consume request, so the drain doesn't ask for its record and the
+  replay check waits for it. A mode with nothing waiting is checked after L2,
+  on the records L2 produced, as before.
 - **Rebalance detection** watches each group's state and member list with
   `ListGroups`. The coordinator isn't visible to the client library, so the
   assertion is `a consumer group rebalances`.

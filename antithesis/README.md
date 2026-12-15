@@ -66,7 +66,7 @@ across both topics, which two independently consumed topics never promise.
 | B4 | each account's balance matches the records consumed | always | eventually |
 | L1 | the system recovers once faults stop | always | eventually |
 | L2 | a produce request completes once faults stop: `<mode>` (×4) | always | eventually |
-| L3 | a consume request completes once faults stop: `<mode>` (×2) | always | eventually |
+| L3 | a consume request completes once faults stop: `<mode>` (×2) | always | eventually, before the drain (after L2 for a mode with nothing waiting) |
 
 Every check runs from the driver (see `docs/properties-v1.md`). The driver
 has its own Kafka clients: an *audit consumer* that reads both topics from the

@@ -584,12 +584,12 @@ impl Shared {
 
     // ---- background requests -----------------------------------------------
 
-    /// Sends the request on a background thread and waits up to
-    /// WAIT_FOR_OUTCOME for the result. Runs `done` when the result arrives
-    /// even if that is later.
+    /// Sends the request on a background thread and waits up to `wait` for
+    /// the result. Runs `done` when the result arrives even if that is later.
     fn send(
         self: &Arc<Self>,
         url: String,
+        wait: Duration,
         done: impl FnOnce(&Shared, &Outcome) + Send + 'static,
     ) -> Option<Outcome> {
         let (tx, rx) = mpsc::channel();
@@ -599,7 +599,7 @@ impl Shared {
             done(&me, &outcome);
             let _ = tx.send(outcome);
         });
-        rx.recv_timeout(WAIT_FOR_OUTCOME).ok()
+        rx.recv_timeout(wait).ok()
     }
 
     fn produce(self: &Arc<Self>, mode: ProduceMode, n: i64) -> Option<Outcome> {
@@ -617,7 +617,7 @@ impl Shared {
             mode.route, mode.topic
         ));
         let start = Instant::now();
-        self.send(url, move |s, outcome| {
+        self.send(url, WAIT_FOR_OUTCOME, move |s, outcome| {
             s.produce_in_flight.fetch_sub(1, Ordering::SeqCst);
             log(format!("produce: {} {} {n}: {outcome:?}", mode.route, mode.topic));
             let ok = matches!(outcome, Outcome::Ok);
@@ -645,6 +645,18 @@ impl Shared {
             std::thread::sleep(IDLE);
             return None;
         }
+        self.send_consume(mode, n, WAIT_FOR_OUTCOME)
+    }
+
+    /// Sends a consume request already counted in `consume_in_flight`. It
+    /// counts in `consume_requested` until its answer arrives, so `available`
+    /// never offers its records to another request.
+    fn send_consume(
+        self: &Arc<Self>,
+        mode: ConsumeMode,
+        n: i64,
+        wait: Duration,
+    ) -> Option<Outcome> {
         self.consume_requested[mode.idx].fetch_add(n, Ordering::SeqCst);
         let url = format!(
             "{}/{}/{}/{}",
@@ -654,7 +666,7 @@ impl Shared {
             "consume: sending {} {} {n}",
             mode.route, mode.topic
         ));
-        self.send(url, move |s, outcome| {
+        self.send(url, wait, move |s, outcome| {
             log(format!(
                 "consume: {} {} {n}: {outcome:?}",
                 mode.route, mode.topic
@@ -1366,10 +1378,67 @@ impl Shared {
         true
     }
 
-    /// L2 and L3: with faults stopped, one small request to every produce mode
-    /// and every consume mode finishes within REQUEST_BOUND. A service that
-    /// answers HTTP can still be wedged behind its lock.
-    fn check_requests_complete(self: &Arc<Self>) {
+    /// L3: with faults stopped, one consume request for a record that is
+    /// waiting finishes within REQUEST_BOUND. A service that answers HTTP can
+    /// still be wedged behind its lock. Runs before the drain, on records
+    /// already waiting, so it can't be starved by L2's requests (D2). Returns
+    /// the modes with nothing to consume, to try again after L2.
+    fn check_consumes_complete(self: &Arc<Self>, modes: &[ConsumeMode]) -> Vec<ConsumeMode> {
+        let mut skipped = vec![];
+        for &mode in modes {
+            let reserve = self
+                .consume_reserve
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let avail = self.available(&mode);
+            if !matches!(avail, Ok(a) if a > 0) {
+                log(format!(
+                    "eventually: L3 {} deferred, nothing to consume: {avail:?}",
+                    mode.route
+                ));
+                skipped.push(mode);
+                continue;
+            }
+            // Counted like any consume request, so the drain doesn't ask for
+            // this record and the replay check waits for it. Not limited by
+            // MAX_IN_FLIGHT: requests stuck since before faults stopped are
+            // exactly what L3 is meant to catch.
+            self.consume_in_flight.fetch_add(1, Ordering::SeqCst);
+            let start = Instant::now();
+            let outcome = self
+                .send_consume(mode, 1, REQUEST_BOUND)
+                .unwrap_or_else(|| Outcome::Unknown(format!("no answer within {REQUEST_BOUND:?}")));
+            drop(reserve);
+            log(format!(
+                "eventually: L3 {}: {outcome:?} in {:?}",
+                mode.route,
+                start.elapsed()
+            ));
+            let ok = matches!(outcome, Outcome::Ok);
+            let details = json!({"mode": mode.route, "outcome": format!("{outcome:?}"),
+                                 "secs": start.elapsed().as_secs_f64(),
+                                 "consume_in_flight": self.consume_in_flight.load(Ordering::SeqCst)});
+            if mode.idx == 0 {
+                assert_always!(
+                    ok,
+                    "a consume request completes once faults stop: exactly_once_pass_through_consumer",
+                    &details
+                );
+            } else {
+                assert_always!(
+                    ok,
+                    "a consume request completes once faults stop: atleast_once_pass_through_consumer",
+                    &details
+                );
+            }
+        }
+        skipped
+    }
+
+    /// L2: with faults stopped, one small request to every produce mode
+    /// finishes within REQUEST_BOUND. Then L3 for the consume modes that had
+    /// nothing to consume before the drain, on the records L2 produced.
+    fn check_produces_complete(self: &Arc<Self>, deferred: &[ConsumeMode]) {
         let bounded = agent(REQUEST_BOUND);
         for mode in PRODUCE_MODES {
             // Give the request a record to send.
@@ -1418,50 +1487,18 @@ impl Shared {
             }
         }
 
+        if deferred.is_empty() {
+            return;
+        }
         // Let the at-least-once group commit, and the audit consumer see the
         // new records, so `available` can count them.
         std::thread::sleep(AUTO_COMMIT_INTERVAL + Duration::from_secs(1));
         self.audit_catch_up();
-        for mode in CONSUME_MODES {
-            let avail = {
-                let _reserve = self
-                    .consume_reserve
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                self.available(&mode)
-            };
-            if !matches!(avail, Ok(a) if a > 0) {
-                log(format!(
-                    "eventually: L3 {} skipped, nothing to consume: {avail:?}",
-                    mode.route
-                ));
-                continue;
-            }
-            let start = Instant::now();
-            let url = format!("{}/{}/{}/1", self.cfg.consumer_url, mode.route, mode.topic);
-            let outcome = post(&bounded, &url);
+        for mode in self.check_consumes_complete(deferred) {
             log(format!(
-                "eventually: L3 {}: {outcome:?} in {:?}",
-                mode.route,
-                start.elapsed()
+                "eventually: L3 {} skipped, nothing to consume after L2",
+                mode.route
             ));
-            let ok = matches!(outcome, Outcome::Ok);
-            let details = json!({"mode": mode.route, "outcome": format!("{outcome:?}"),
-                                 "secs": start.elapsed().as_secs_f64(),
-                                 "consume_in_flight": self.consume_in_flight.load(Ordering::SeqCst)});
-            if mode.idx == 0 {
-                assert_always!(
-                    ok,
-                    "a consume request completes once faults stop: exactly_once_pass_through_consumer",
-                    &details
-                );
-            } else {
-                assert_always!(
-                    ok,
-                    "a consume request completes once faults stop: atleast_once_pass_through_consumer",
-                    &details
-                );
-            }
         }
     }
 
@@ -1510,6 +1547,9 @@ impl Shared {
             &json!({"not_serving": down})
         );
         if down.is_empty() {
+            // L3 first, on records already waiting: a stuck consumer is then
+            // checked even when L2's requests use up the timeline (D2).
+            let deferred = self.check_consumes_complete(&CONSUME_MODES);
             // Producing has stopped, but requests already sent may still mark
             // rows produced. Let them finish (bounded: a stuck producer is L2's
             // to report), then read everything left on both topics and check
@@ -1551,7 +1591,7 @@ impl Shared {
                     "eventually: replay check skipped: consume requests still outstanding (see L3)",
                 );
             }
-            self.check_requests_complete();
+            self.check_produces_complete(&deferred);
         }
         log("eventually: ending the timeline");
         std::process::exit(0);

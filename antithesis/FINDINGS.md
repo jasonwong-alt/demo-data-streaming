@@ -221,7 +221,7 @@ Findings 5 and 8 didn't occur (L4 passed).
   (bounded) for `produce_in_flight == 0` before draining, and count records
   the audit consumer sees past each group's committed offset, not only
   Postgres rows.
-- **D2. L3 runs after the four L2 requests.** Under finding 1 each L2 request
+- **D2 (fixed on `fix/properties-v1`). L3 runs after the four L2 requests.** Under finding 1 each L2 request
   waits the full 60 s bound, so the timeline often ends before L3 runs. In
   the vtime 314 timeline the consumer was stuck in finding 6 and L3 never got
   to check it. Fix: run the L2 and L3 requests concurrently, or L3 first.
