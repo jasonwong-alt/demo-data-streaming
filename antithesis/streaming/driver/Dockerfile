@@ -2,6 +2,8 @@
 # coverage instrumentation, per
 # https://antithesis.com/docs/reference/sdk/rust/instrumentation/
 FROM rust:1-trixie AS build
+# cmake builds librdkafka for the audit consumer and admin client.
+RUN apt-get update && apt-get install -y --no-install-recommends cmake && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY driver/Cargo.toml driver/Cargo.lock ./
 COPY driver/src ./src

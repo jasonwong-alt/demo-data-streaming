@@ -23,8 +23,8 @@ Antithesis controls it. Its rules, run concurrently on several workers:
 
 - **insert accounts / insert transfers:** write fund-account and transfer
   records into the state-tracker, as the old data generator client did.
-  Transfers pick any known account, favoring the newest, whose funding may not
-  have been consumed yet. Inserts pause while 400 records wait to be produced.
+  Transfers pick two different known accounts (no self-transfers),
+  favoring the newest, whose funding may not have been consumed yet. Inserts pause while 400 records wait to be produced.
 - **produce:** `POST producer:3000/<mode>/<topic>/<n>`, one of the four
   delivery modes (`exactly_once_{single,batch}` to `bankEO`,
   `atleast_once_{single,batch}` to `bankAO`), 1-100 records.
@@ -48,19 +48,45 @@ history lines up with earlier runs, except the ordering property, which
 follows `antithesis-instrumentation` (e930628): the old one flagged id gaps
 across both topics, which two independently consumed topics never promise.
 
-| Property | Type | Checked |
-|---|---|---|
-| Instances of exactly_once_producer produces more than once | always | anytime, and in the eventually |
-| Exactly-once topic is consumed in the order it was produced | always | anytime, and in the eventually |
-| Final total equals expected total | always | anytime (on two identical consecutive DynamoDB scans, since a scan isn't isolated from transactions), and in the eventually |
-| produced ibans match ibans in dynamo | always | anytime, and in the eventually |
-| Produced data matches consumed data after 30s of not producing and only consuming | always | eventually |
-| the system recovers once faults stop | always | eventually |
+| ID | Property | Type | Checked |
+|---|---|---|---|
+| S1 | Instances of exactly_once_producer produces more than once | always | anytime, and in the eventually |
+| S1k | bankEO holds each record at most once | always | audit consumer, anytime and in the eventually |
+| S2 | Exactly-once topic is consumed in the order it was produced | always | anytime, and in the eventually |
+| S2k | bankEO holds records in the order the producer committed them | always | audit consumer + state-tracker |
+| S3a | no exactly-once record is lost | always | eventually |
+| S3b | no at-least-once record is lost | always | eventually |
+| S3 | Produced data matches consumed data after 30s of not producing and only consuming | always | eventually (kept for history) |
+| S4 | every record in Kafka was inserted by the driver | always | audit consumer + driver model |
+| S5 | every record in Kafka carries the payload the driver inserted | always | audit consumer + driver model |
+| S6 | a record is consumed only from the topic its producer mode writes to | always | state-tracker |
+| B1 | Final total equals expected total | always | anytime (on two identical consecutive DynamoDB scans, since a scan isn't isolated from transactions), and in the eventually |
+| B2 | produced ibans match ibans in dynamo | always | anytime, and in the eventually |
+| B2m | every account in DynamoDB was created by the driver | always | anytime, and in the eventually |
+| B4 | each account's balance matches the records consumed | always | eventually |
+| L1 | the system recovers once faults stop | always | eventually |
+| L2 | a produce request completes once faults stop: `<mode>` (×4) | always | eventually |
+| L3 | a consume request completes once faults stop: `<mode>` (×2) | always | eventually |
+
+Every check runs from the driver (see `docs/properties-v1.md`). The driver
+has its own Kafka clients: an *audit consumer* that reads both topics from the
+start (`bankEO` with `read_committed`) and a group observer that reads the SUT
+groups' committed offsets and membership. Neither joins the SUT's groups or
+commits. At setup the driver creates both topics with 1 partition, RF=3 and
+`min.insync.replicas=2`. It inserts records with ids it picks itself, so its
+model knows every id and payload, even for an insert whose outcome is unknown.
 
 Exploration assertions in the driver: `the workload starts`, `a produce
 request completes: <mode>` for each mode, `a consume request completes:
-<mode>` for each mode, and `a produce/consume request fails or gets no
-answer`. The producer and consumer keep their own SDK assertions.
+<mode>` for each mode, `a produce/consume request fails or gets no
+answer`, `a produce request succeeds after a slow or failed attempt`,
+`bankAO holds a record more than once`, `an at-least-once record is consumed
+more than once`, `a consumer group's committed offset is ahead of what it
+recorded`, `a record is in Kafka while its row is still unproduced`, `a
+transfer is consumed before its account's funding`, `an account balance goes
+negative` (overdrafts are allowed), `the drain starts with records still on
+both topics`, `a consumer group rebalances` and `the balance replay check
+runs`. The producer and consumer keep their own SDK assertions.
 
 ### Faults
 

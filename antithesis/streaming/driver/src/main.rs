@@ -11,14 +11,16 @@
 
 use antithesis_instrumentation as _;
 
+mod kafka;
+
 use antithesis_sdk::prelude::*;
 use hegel::TestCase;
 use hegel::generators as gs;
 use hegel::stateful::machine;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -47,18 +49,46 @@ const MAX_ACCOUNTS: usize = 300;
 /// stopped.
 const DRAIN_WINDOW: Duration = Duration::from_secs(30);
 const RECOVERY_DEADLINE: Duration = Duration::from_secs(240);
+/// Once faults stop and the system recovers, a small produce or consume request
+/// must finish within this bound (L2, L3).
+const REQUEST_BOUND: Duration = Duration::from_secs(60);
+/// The producer's Kafka send timeout. A produce request slower than this went
+/// through at least one retry.
+const KAFKA_SEND_TIMEOUT: Duration = Duration::from_secs(60);
+/// librdkafka's default auto-commit interval, used by the at-least-once
+/// consumer group.
+const AUTO_COMMIT_INTERVAL: Duration = Duration::from_secs(5);
+const FUND: &str = "_banktest_fund_account";
+const TRANSFER: &str = "_banktest_transaction";
 
 #[derive(Clone, Copy, Debug)]
 struct ProduceMode {
     route: &'static str,
     topic: &'static str,
+    idx: usize,
 }
 
 const PRODUCE_MODES: [ProduceMode; 4] = [
-    ProduceMode { route: "exactly_once_single", topic: "bankEO" },
-    ProduceMode { route: "exactly_once_batch", topic: "bankEO" },
-    ProduceMode { route: "atleast_once_single", topic: "bankAO" },
-    ProduceMode { route: "atleast_once_batch", topic: "bankAO" },
+    ProduceMode {
+        route: "exactly_once_single",
+        topic: "bankEO",
+        idx: 0,
+    },
+    ProduceMode {
+        route: "exactly_once_batch",
+        topic: "bankEO",
+        idx: 1,
+    },
+    ProduceMode {
+        route: "atleast_once_single",
+        topic: "bankAO",
+        idx: 2,
+    },
+    ProduceMode {
+        route: "atleast_once_batch",
+        topic: "bankAO",
+        idx: 3,
+    },
 ];
 
 #[derive(Clone, Copy, Debug)]
@@ -143,7 +173,10 @@ impl Pg {
         };
         match f(&mut client) {
             Ok(v) => {
-                self.pool.lock().unwrap_or_else(|e| e.into_inner()).push(client);
+                self.pool
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(client);
                 Ok(v)
             }
             // The call failed so close this connection instead of reusing it.
@@ -171,7 +204,11 @@ enum Outcome {
 }
 
 fn post(agent: &ureq::Agent, url: &str) -> Outcome {
-    match agent.post(url).set("Content-Type", "application/json").call() {
+    match agent
+        .post(url)
+        .set("Content-Type", "application/json")
+        .call()
+    {
         Ok(_) => Outcome::Ok,
         Err(ureq::Error::Status(code, resp)) => {
             Outcome::Failed(format!("{code} {}", resp.into_string().unwrap_or_default()))
@@ -251,6 +288,46 @@ fn tcp_up(addr: &str) -> Result<(), String> {
 // The driver's state
 // ---------------------------------------------------------------------------
 
+/// A record as the driver inserted it. This is the driver's ground truth: the
+/// state-tracker's produced/consumed columns are the SUT's claims about it.
+struct Inserted {
+    /// The `data` column exactly as inserted.
+    data: String,
+    /// The record type, stored in the `topic` column: FUND or TRANSFER.
+    kind: &'static str,
+    /// False while the insert's outcome is unknown: the row may or may not
+    /// exist.
+    certain: bool,
+}
+
+/// A transfer or a funding record, parsed back from `Inserted::data`.
+enum Op {
+    Fund {
+        iban: String,
+    },
+    Transfer {
+        from: String,
+        to: String,
+        amount: i64,
+    },
+}
+
+impl Inserted {
+    fn op(&self) -> Option<Op> {
+        let v: Value = serde_json::from_str(&self.data).ok()?;
+        let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+        if self.kind == FUND {
+            Some(Op::Fund { iban: s("iban")? })
+        } else {
+            Some(Op::Transfer {
+                from: s("from")?,
+                to: s("to")?,
+                amount: v.get("amount")?.as_i64()?,
+            })
+        }
+    }
+}
+
 struct Shared {
     cfg: Config,
     pg: Pg,
@@ -261,6 +338,19 @@ struct Shared {
     /// Lists the IBANs of the accounts the driver has created.
     accounts: Mutex<Vec<String>>,
     next_account: AtomicI64,
+    /// Every record the driver inserted, or may have inserted, by row id. The
+    /// driver picks the ids itself so it knows them before the insert commits.
+    model: Mutex<BTreeMap<i32, Inserted>>,
+    next_id: AtomicI32,
+    /// The driver's own reader of both topics.
+    audit: Mutex<kafka::Audit>,
+    /// Reads the SUT consumer groups' committed offsets and membership.
+    groups: Mutex<kafka::Groups>,
+    /// Whether the last request of each produce mode failed or got no answer.
+    produce_failed_last: [AtomicBool; 4],
+    /// Set once the run has shown a transfer consumed before its account's
+    /// funding. That query is costly and the assertion needs only one example.
+    seen_transfer_before_fund: AtomicBool,
     produce_in_flight: AtomicUsize,
     consume_in_flight: AtomicUsize,
     /// Counts the records per topic that in-progress consume calls have
@@ -309,7 +399,10 @@ impl Shared {
         }
         // The producer and consumer have no health endpoint so the driver treats
         // any HTTP answer, even a 404, as ready.
-        for (name, url) in [("producer", &self.cfg.producer_url), ("consumer", &self.cfg.consumer_url)] {
+        for (name, url) in [
+            ("producer", &self.cfg.producer_url),
+            ("consumer", &self.cfg.consumer_url),
+        ] {
             match self.quick.get(url).call() {
                 Ok(_) | Err(ureq::Error::Status(..)) => {}
                 Err(e) => down.push(format!("{name}: {e}")),
@@ -377,8 +470,11 @@ impl Shared {
 
     fn backlog(&self) -> Result<i64, String> {
         self.pg.with(|c| {
-            c.query_one("SELECT count(*) FROM producer WHERE produced_timestamp IS NULL", &[])
-                .map(|r| r.get::<_, i64>(0))
+            c.query_one(
+                "SELECT count(*) FROM producer WHERE produced_timestamp IS NULL",
+                &[],
+            )
+            .map(|r| r.get::<_, i64>(0))
         })
     }
 
@@ -395,17 +491,95 @@ impl Shared {
         })
     }
 
+    /// Inserts the records in one transaction, with ids the driver picks. The
+    /// records enter the model before the insert, as uncertain, and become
+    /// certain once it commits. A failed insert may still have committed, so
+    /// its records stay in the model as uncertain.
     fn insert(&self, rows: &[(Value, &'static str)]) -> Result<(), String> {
-        self.pg.with(|c| {
+        let rows: Vec<(i32, String, &'static str)> = rows
+            .iter()
+            .map(|(d, k)| {
+                (
+                    self.next_id.fetch_add(1, Ordering::SeqCst),
+                    d.to_string(),
+                    *k,
+                )
+            })
+            .collect();
+        {
+            let mut model = self.model.lock().unwrap_or_else(|e| e.into_inner());
+            for (id, data, kind) in &rows {
+                model.insert(
+                    *id,
+                    Inserted {
+                        data: data.clone(),
+                        kind,
+                        certain: false,
+                    },
+                );
+            }
+        }
+        let r = self.pg.with(|c| {
             let mut tx = c.transaction()?;
-            for (data, topic) in rows {
+            for (id, data, kind) in &rows {
                 tx.execute(
-                    "INSERT INTO producer (data, topic) VALUES ($1, $2)",
-                    &[&data.to_string(), topic],
+                    "INSERT INTO producer (id, data, topic) OVERRIDING SYSTEM VALUE
+                     VALUES ($1, $2, $3)",
+                    &[id, data, kind],
                 )?;
             }
             tx.commit()
-        })
+        });
+        if r.is_ok() {
+            let mut model = self.model.lock().unwrap_or_else(|e| e.into_inner());
+            for (id, ..) in &rows {
+                if let Some(m) = model.get_mut(id) {
+                    m.certain = true;
+                }
+            }
+        }
+        r
+    }
+
+    /// Creates both topics before anything can auto-create them (Q6).
+    fn create_topics(&self) {
+        let mut wl = WaitLog(String::new());
+        loop {
+            match kafka::ensure_topics(&self.cfg.kafka.join(",")) {
+                Ok(desc) => return log(format!("topics ready: {desc}")),
+                Err(e) => wl.say(format!("creating topics: {e}")),
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+
+    /// The number of records the SUT's consumer group can still read on this
+    /// topic, as far as the driver can tell: the records the audit consumer has
+    /// seen at or after the group's committed offset.
+    fn kafka_available(&self, mode: &ConsumeMode) -> Result<i64, String> {
+        let committed = self
+            .groups
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .committed(mode.idx)?;
+        Ok(self
+            .audit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .count_from(mode.idx, committed))
+    }
+
+    /// How many records a new consume request on this topic may ask for. A
+    /// consume request blocks, holding the consumer's only lock, until it has
+    /// read that many, so asking for a record that isn't there would hang the
+    /// consumer because of the driver. The state-tracker's unconsumed rows
+    /// overcount when a record is lost, and Kafka overcounts while the
+    /// at-least-once group's commit lags its position, so take the smaller.
+    /// Call it with `consume_reserve` held.
+    fn available(&self, mode: &ConsumeMode) -> Result<i64, String> {
+        let pg = self.unconsumed(mode)?;
+        let kafka = self.kafka_available(mode)?;
+        Ok(pg.min(kafka) - self.consume_requested[mode.idx].load(Ordering::SeqCst))
     }
 
     // ---- background requests -----------------------------------------------
@@ -434,13 +608,27 @@ impl Shared {
             std::thread::sleep(IDLE);
             return None;
         }
-        let url = format!("{}/{}/{}/{}", self.cfg.producer_url, mode.route, mode.topic, n);
-        log(format!("produce: sending {} {} {n}", mode.route, mode.topic));
+        let url = format!(
+            "{}/{}/{}/{}",
+            self.cfg.producer_url, mode.route, mode.topic, n
+        );
+        log(format!(
+            "produce: sending {} {} {n}",
+            mode.route, mode.topic
+        ));
+        let start = Instant::now();
         self.send(url, move |s, outcome| {
             s.produce_in_flight.fetch_sub(1, Ordering::SeqCst);
             log(format!("produce: {} {} {n}: {outcome:?}", mode.route, mode.topic));
             let ok = matches!(outcome, Outcome::Ok);
-            let details = json!({"mode": mode.route, "records": n, "outcome": format!("{outcome:?}")});
+            let secs = start.elapsed().as_secs_f64();
+            let details = json!({"mode": mode.route, "records": n, "outcome": format!("{outcome:?}"), "secs": secs});
+            let failed_before = s.produce_failed_last[mode.idx].swap(!ok, Ordering::SeqCst);
+            assert_sometimes!(
+                ok && (failed_before || start.elapsed() > KAFKA_SEND_TIMEOUT),
+                "a produce request succeeds after a slow or failed attempt",
+                &json!({"mode": mode.route, "records": n, "secs": secs, "previous_failed": failed_before})
+            );
             match mode.route {
                 "exactly_once_single" => assert_sometimes!(ok, "a produce request completes: exactly_once_single", &details),
                 "exactly_once_batch" => assert_sometimes!(ok, "a produce request completes: exactly_once_batch", &details),
@@ -458,18 +646,36 @@ impl Shared {
             return None;
         }
         self.consume_requested[mode.idx].fetch_add(n, Ordering::SeqCst);
-        let url = format!("{}/{}/{}/{}", self.cfg.consumer_url, mode.route, mode.topic, n);
-        log(format!("consume: sending {} {} {n}", mode.route, mode.topic));
+        let url = format!(
+            "{}/{}/{}/{}",
+            self.cfg.consumer_url, mode.route, mode.topic, n
+        );
+        log(format!(
+            "consume: sending {} {} {n}",
+            mode.route, mode.topic
+        ));
         self.send(url, move |s, outcome| {
-            log(format!("consume: {} {} {n}: {outcome:?}", mode.route, mode.topic));
+            log(format!(
+                "consume: {} {} {n}: {outcome:?}",
+                mode.route, mode.topic
+            ));
             s.consume_in_flight.fetch_sub(1, Ordering::SeqCst);
             s.consume_requested[mode.idx].fetch_sub(n, Ordering::SeqCst);
             let ok = matches!(outcome, Outcome::Ok);
-            let details = json!({"mode": mode.route, "records": n, "outcome": format!("{outcome:?}")});
+            let details =
+                json!({"mode": mode.route, "records": n, "outcome": format!("{outcome:?}")});
             if mode.idx == 0 {
-                assert_sometimes!(ok, "a consume request completes: exactly_once_pass_through_consumer", &details);
+                assert_sometimes!(
+                    ok,
+                    "a consume request completes: exactly_once_pass_through_consumer",
+                    &details
+                );
             } else {
-                assert_sometimes!(ok, "a consume request completes: atleast_once_pass_through_consumer", &details);
+                assert_sometimes!(
+                    ok,
+                    "a consume request completes: atleast_once_pass_through_consumer",
+                    &details
+                );
             }
             assert_sometimes!(!ok, "a consume request fails or gets no answer", &details);
         })
@@ -519,7 +725,10 @@ impl Shared {
             )
         });
         let Ok(rows) = rows else { return };
-        let rows: Vec<(i32, i64, i64)> = rows.iter().map(|r| (r.get(0), r.get(1), r.get(2))).collect();
+        let rows: Vec<(i32, i64, i64)> = rows
+            .iter()
+            .map(|r| (r.get(0), r.get(1), r.get(2)))
+            .collect();
         let out_of_order: Vec<Value> = rows
             .windows(2)
             .filter(|w| w[1].1 < w[0].1)
@@ -538,10 +747,17 @@ impl Shared {
 
     /// Reads every account until two reads in a row match. A single read can
     /// catch a transfer halfway through. Two matching reads cannot.
+    /// A missing table counts as no accounts, since the consumer creates it on
+    /// its first request.
     fn stable_scan(&self) -> Option<BTreeMap<String, f64>> {
-        let mut prev = ddb_scan(&self.quick, &self.cfg.ddb_url).ok()??;
+        let scan = || {
+            ddb_scan(&self.quick, &self.cfg.ddb_url)
+                .ok()
+                .map(Option::unwrap_or_default)
+        };
+        let mut prev = scan()?;
         for _ in 0..5 {
-            let next = ddb_scan(&self.quick, &self.cfg.ddb_url).ok()??;
+            let next = scan()?;
             if next == prev {
                 return Some(next);
             }
@@ -553,7 +769,25 @@ impl Shared {
     /// Checks that the total balance equals the starting funds of every account.
     /// Transfers only move money between accounts.
     fn check_balance(&self) {
-        let Some(accounts) = self.stable_scan() else { return };
+        let Some(accounts) = self.stable_scan() else {
+            return;
+        };
+        if accounts.is_empty() {
+            return;
+        }
+        // Overdrafts are allowed (a refund can push a balance negative), so
+        // this is only an exploration assertion.
+        let (low_iban, low) = accounts
+            .iter()
+            .min_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, b)| (i.clone(), *b as i64))
+            .unwrap_or_default();
+        assert_sometimes_less_than!(
+            low,
+            0i64,
+            "an account balance goes negative",
+            &json!({"iban": low_iban})
+        );
         let total: f64 = accounts.values().sum();
         let expected = (accounts.len() as i64 * INITIAL_FUNDING) as f64;
         assert_always!(
@@ -568,7 +802,9 @@ impl Shared {
     /// consumer has read. The driver reads DynamoDB first because the consumer
     /// marks a record as read before it applies it.
     fn check_ibans(&self) {
-        let Ok(Some(accounts)) = ddb_scan(&self.quick, &self.cfg.ddb_url) else { return };
+        let Ok(Some(accounts)) = ddb_scan(&self.quick, &self.cfg.ddb_url) else {
+            return;
+        };
         let funded = self.pg.with(|c| {
             c.query(
                 "SELECT data::jsonb->>'iban' FROM producer
@@ -584,6 +820,625 @@ impl Shared {
             "produced ibans match ibans in dynamo",
             &json!({"diff": diff.iter().take(50).collect::<Vec<_>>(), "count": diff.len()})
         );
+
+        // B2m: the same, against every account the driver created (or may
+        // have created) instead of the SUT's own bookkeeping.
+        let mine: HashSet<String> = {
+            let model = self.model.lock().unwrap_or_else(|e| e.into_inner());
+            model
+                .values()
+                .filter_map(|r| match r.op() {
+                    Some(Op::Fund { iban }) => Some(iban),
+                    _ => None,
+                })
+                .collect()
+        };
+        let invented: Vec<&String> = accounts.keys().filter(|i| !mine.contains(*i)).collect();
+        assert_always!(
+            invented.is_empty(),
+            "every account in DynamoDB was created by the driver",
+            &json!({"invented": invented.iter().take(50).collect::<Vec<_>>(), "count": invented.len(),
+                    "driver_accounts": mine.len()})
+        );
+    }
+
+    // ---- the audit consumer (S1k, S4, S5) ------------------------------------
+
+    /// Reads what's new in both topics and checks each record against the
+    /// driver's model.
+    fn audit(&self) {
+        let Ok(mut audit) = self.audit.try_lock() else {
+            return std::thread::sleep(IDLE);
+        };
+        let seen = audit.poll(Duration::from_millis(300), 2000);
+        drop(audit);
+        self.check_seen(&seen);
+    }
+
+    fn check_seen(&self, seen: &[kafka::Seen]) {
+        if seen.is_empty() {
+            return;
+        }
+        let eo_dupes: Vec<Value> = seen
+            .iter()
+            .filter(|r| r.topic == 0 && r.copies > 1)
+            .map(|r| r.details())
+            .collect();
+        assert_always!(
+            eo_dupes.is_empty(),
+            "bankEO holds each record at most once",
+            &json!({"duplicates": eo_dupes.iter().take(20).collect::<Vec<_>>(), "count": eo_dupes.len()})
+        );
+        let ao_dupe = seen.iter().find(|r| r.topic == 1 && r.copies > 1);
+        assert_sometimes!(
+            ao_dupe.is_some(),
+            "bankAO holds a record more than once",
+            &json!({"example": ao_dupe.map(|r| r.details())})
+        );
+
+        let mut phantoms = vec![];
+        let mut corrupt = vec![];
+        {
+            let model = self.model.lock().unwrap_or_else(|e| e.into_inner());
+            for r in seen {
+                let known = r.id.and_then(|id| model.get(&id));
+                match known {
+                    // The key, the payload's id and the driver's model must agree.
+                    None => phantoms.push(r.details()),
+                    Some(_) if r.key != r.id => phantoms.push(r.details()),
+                    Some(m) => {
+                        if r.data.as_deref() != Some(m.data.as_str())
+                            || r.kind.as_deref() != Some(m.kind)
+                        {
+                            corrupt.push(json!({"in_kafka": r.details(),
+                                                "inserted": {"data": m.data, "kind": m.kind, "certain": m.certain}}));
+                        }
+                    }
+                }
+            }
+        }
+        assert_always!(
+            phantoms.is_empty(),
+            "every record in Kafka was inserted by the driver",
+            &json!({"phantoms": phantoms.iter().take(20).collect::<Vec<_>>(), "count": phantoms.len()})
+        );
+        assert_always!(
+            corrupt.is_empty(),
+            "every record in Kafka carries the payload the driver inserted",
+            &json!({"corrupt": corrupt.iter().take(20).collect::<Vec<_>>(), "count": corrupt.len()})
+        );
+
+        // The producer marks a row after the Kafka commit, so a record can be
+        // in the log while its row still reads unproduced: the window in which
+        // a producer stop duplicates an exactly-once record.
+        let ids: Vec<i32> = seen.iter().filter_map(|r| r.id).collect();
+        let unmarked = self.pg.with(|c| {
+            c.query(
+                "SELECT id FROM producer WHERE id = ANY($1) AND produced_timestamp IS NULL LIMIT 10",
+                &[&ids],
+            )
+        });
+        if let Ok(rows) = unmarked {
+            let unmarked: Vec<i32> = rows.iter().map(|r| r.get(0)).collect();
+            assert_sometimes!(
+                !unmarked.is_empty(),
+                "a record is in Kafka while its row is still unproduced",
+                &json!({"ids": unmarked})
+            );
+        }
+    }
+
+    /// The whole-log version of the duplicate check, for the quiet system.
+    fn check_audit_dupes(&self) {
+        let dupes = self
+            .audit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .duplicates(0);
+        assert_always!(
+            dupes.is_empty(),
+            "bankEO holds each record at most once",
+            &json!({"duplicates": dupes.iter().take(20).map(|(id, c)| json!({"id": id, "copies": c})).collect::<Vec<_>>(),
+                    "count": dupes.len()})
+        );
+    }
+
+    /// S2k: bankEO holds records in the order the producer committed them. The
+    /// producer sets `produced_seq` after each commit, under a service-wide
+    /// lock, so offsets and `produced_seq` must rise together. A record with
+    /// several copies is left to S1k, and a row last sent by an at-least-once
+    /// request (after an unmarked exactly-once send) carries that later seq,
+    /// so only exactly-once rows count.
+    fn check_kafka_order(&self) {
+        let entries: Vec<(i64, i32)> = {
+            let audit = self.audit.lock().unwrap_or_else(|e| e.into_inner());
+            audit
+                .entries(0)
+                .into_iter()
+                .filter(|(_, id)| audit.copies(0, *id) == 1)
+                .collect()
+        };
+        if entries.len() < 2 {
+            return;
+        }
+        let ids: Vec<i32> = entries.iter().map(|(_, id)| *id).collect();
+        let seqs = self.pg.with(|c| {
+            c.query(
+                "SELECT id, produced_seq FROM producer
+                 WHERE id = ANY($1) AND produced_seq IS NOT NULL AND producer_type LIKE '/exactly_once%'",
+                &[&ids],
+            )
+        });
+        let Ok(seqs) = seqs else { return };
+        let seqs: HashMap<i32, i64> = seqs.iter().map(|r| (r.get(0), r.get(1))).collect();
+        let ordered: Vec<(i64, i32, i64)> = entries
+            .iter()
+            .filter_map(|(o, id)| seqs.get(id).map(|s| (*o, *id, *s)))
+            .collect();
+        let out_of_order: Vec<Value> = ordered
+            .windows(2)
+            .filter(|w| w[1].2 < w[0].2)
+            .take(20)
+            .map(|w| {
+                json!({
+                    "earlier": {"offset": w[0].0, "id": w[0].1, "produced_seq": w[0].2},
+                    "later": {"offset": w[1].0, "id": w[1].1, "produced_seq": w[1].2},
+                })
+            })
+            .collect();
+        assert_always!(
+            out_of_order.is_empty(),
+            "bankEO holds records in the order the producer committed them",
+            &json!({"checked": ordered.len(), "out_of_order": out_of_order})
+        );
+    }
+
+    // ---- consumer groups ---------------------------------------------------
+
+    /// Watches the SUT groups: a committed offset ahead of what the consumer
+    /// recorded (the window where records get lost), and rebalances.
+    fn check_offsets(&self) {
+        for mode in CONSUME_MODES {
+            let i = mode.idx;
+            let (committed, change) = {
+                let mut g = self.groups.lock().unwrap_or_else(|e| e.into_inner());
+                (g.committed(i), g.change(i))
+            };
+            match change {
+                Ok(change) => assert_sometimes!(
+                    change.is_some(),
+                    "a consumer group rebalances",
+                    &json!({"change": change})
+                ),
+                Err(e) => log(format!("groups: {e}")),
+            }
+            let Ok(committed) = committed else { continue };
+            // Read the committed offset first, then the state-tracker: a record
+            // below the offset that still reads unconsumed was committed before
+            // the consumer recorded it.
+            let ids = self
+                .audit
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .ids_before(i, committed, 200);
+            if ids.is_empty() {
+                continue;
+            }
+            let rows = self.pg.with(|c| {
+                c.query(
+                    "SELECT id FROM producer WHERE id = ANY($1) AND consumed_timestamp IS NULL LIMIT 10",
+                    &[&ids],
+                )
+            });
+            let Ok(rows) = rows else { continue };
+            let unrecorded: Vec<i32> = rows.iter().map(|r| r.get(0)).collect();
+            assert_sometimes!(
+                !unrecorded.is_empty(),
+                "a consumer group's committed offset is ahead of what it recorded",
+                &json!({"group": kafka::GROUPS[i], "topic": kafka::TOPICS[i],
+                        "committed": committed, "unrecorded": unrecorded})
+            );
+        }
+    }
+
+    // ---- state-tracker checks ----------------------------------------------
+
+    /// S6: a record is consumed from the topic its producer mode writes to.
+    fn check_routing(&self) {
+        let rows = self.pg.with(|c| {
+            c.query(
+                "SELECT id, producer_type, consumer_type FROM producer
+                 WHERE producer_type IS NOT NULL AND consumer_type IS NOT NULL
+                   AND (producer_type LIKE '/exactly_once%') <> (consumer_type LIKE '/exactly_once%')
+                 ORDER BY id LIMIT 20",
+                &[],
+            )
+        });
+        let Ok(rows) = rows else { return };
+        let bad: Vec<Value> = rows
+            .iter()
+            .map(|r| {
+                json!({"id": r.get::<_, i32>(0), "producer_type": r.get::<_, Option<String>>(1),
+                            "consumer_type": r.get::<_, Option<String>>(2)})
+            })
+            .collect();
+        assert_always!(
+            bad.is_empty(),
+            "a record is consumed only from the topic its producer mode writes to",
+            &json!({"mismatched": bad})
+        );
+    }
+
+    /// Exploration assertions that read the state-tracker.
+    fn check_exploration(&self) {
+        let dup = self.pg.with(|c| {
+            c.query(
+                "SELECT id, consumed_count FROM producer
+                 WHERE consumed_count > 1 AND producer_type LIKE '/atleast_once%' LIMIT 1",
+                &[],
+            )
+        });
+        if let Ok(rows) = dup {
+            assert_sometimes!(
+                !rows.is_empty(),
+                "an at-least-once record is consumed more than once",
+                &json!({"example": rows.first().map(|r| json!({"id": r.get::<_, i32>(0), "consumed_count": r.get::<_, i32>(1)}))})
+            );
+        }
+
+        if self.seen_transfer_before_fund.load(Ordering::Relaxed) {
+            return;
+        }
+        let rows = self.pg.with(|c| {
+            c.query(
+                "SELECT id, consumed_seq FROM producer WHERE consumed_seq IS NOT NULL",
+                &[],
+            )
+        });
+        let Ok(rows) = rows else { return };
+        let consumed: HashMap<i32, i64> = rows.iter().map(|r| (r.get(0), r.get(1))).collect();
+        let model = self.model.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fund_seq: HashMap<String, i64> = HashMap::new();
+        let mut transfers = vec![];
+        for (id, seq) in &consumed {
+            match model.get(id).and_then(Inserted::op) {
+                Some(Op::Fund { iban }) => {
+                    fund_seq.insert(iban, *seq);
+                }
+                Some(Op::Transfer { from, to, .. }) => transfers.push((*id, *seq, from, to)),
+                None => {}
+            }
+        }
+        drop(model);
+        let early = transfers.iter().find_map(|(id, seq, from, to)| {
+            [from, to]
+                .into_iter()
+                .find(|a| fund_seq.get(*a).is_none_or(|f| f > seq))
+                .map(|a| json!({"transfer": id, "consumed_seq": seq, "account": a, "fund_consumed_seq": fund_seq.get(a)}))
+        });
+        if early.is_some() {
+            self.seen_transfer_before_fund
+                .store(true, Ordering::Relaxed);
+        }
+        assert_sometimes!(
+            early.is_some(),
+            "a transfer is consumed before its account's funding",
+            &json!({"example": early})
+        );
+    }
+
+    // ---- quiescent checks --------------------------------------------------
+
+    /// S3a and S3b (and the original combined S3): every produced record was
+    /// consumed. Each missing record says whether it is in Kafka and whether
+    /// its consumer group committed past it, which tells "lost by Kafka" from
+    /// "lost by the consumer".
+    fn check_lost(&self, audit_caught_up: bool) {
+        let Ok(missing) = self.produced_not_consumed() else {
+            return;
+        };
+        let committed: Vec<Option<i64>> = {
+            let g = self.groups.lock().unwrap_or_else(|e| e.into_inner());
+            (0..2).map(|i| g.committed(i).ok()).collect()
+        };
+        let audit = self.audit.lock().unwrap_or_else(|e| e.into_inner());
+        let describe = |id: i32, ptype: &Option<String>| {
+            let fam = if ptype
+                .as_deref()
+                .is_some_and(|t| t.starts_with("/exactly_once"))
+            {
+                0
+            } else {
+                1
+            };
+            let in_log: Vec<Value> = (0..2)
+                .filter_map(|t| audit.first_offset(t, id).map(|o| json!({"topic": kafka::TOPICS[t], "offset": o, "copies": audit.copies(t, id)})))
+                .collect();
+            let past = audit
+                .first_offset(fam, id)
+                .zip(committed[fam])
+                .map(|(o, c)| c > o);
+            json!({"id": id, "producer_type": ptype, "in_kafka": in_log, "group_committed_past_it": past})
+        };
+        let (eo, ao): (Vec<_>, Vec<_>) = missing
+            .iter()
+            .partition(|(_, t)| t.as_deref().is_some_and(|t| t.starts_with("/exactly_once")));
+        let ctx = json!({"audit_caught_up": audit_caught_up,
+                         "committed": {"bankEO (group 2)": committed[0], "bankAO (group 1)": committed[1]},
+                         "audit_records": {"bankEO": audit.len(0), "bankAO": audit.len(1)}});
+        assert_always!(
+            eo.is_empty(),
+            "no exactly-once record is lost",
+            &json!({"count": eo.len(), "first": eo.iter().take(30).map(|(id, t)| describe(*id, t)).collect::<Vec<_>>(), "context": ctx})
+        );
+        assert_always!(
+            ao.is_empty(),
+            "no at-least-once record is lost",
+            &json!({"count": ao.len(), "first": ao.iter().take(30).map(|(id, t)| describe(*id, t)).collect::<Vec<_>>(), "context": ctx})
+        );
+        assert_always!(
+            missing.is_empty(),
+            "Produced data matches consumed data after 30s of not producing and only consuming",
+            &json!({"count": missing.len(),
+                    "first": missing.iter().take(50).map(|(id, t)| json!({"id": id, "producer_type": t})).collect::<Vec<_>>()})
+        );
+    }
+
+    /// B4 (and B3 through it): each account's balance equals 1000 if its
+    /// funding record was consumed, plus incoming minus outgoing over consumed
+    /// transfers, each counted as many times as it was consumed. Quiescent only:
+    /// the consumer records a record before it applies it.
+    fn check_replay(&self) {
+        let Some(actual) = self.stable_scan() else {
+            return log("replay: DynamoDB scan failed");
+        };
+        let rows = self.pg.with(|c| {
+            c.query(
+                "SELECT id, consumed_count FROM producer WHERE consumed_count > 0",
+                &[],
+            )
+        });
+        let Ok(rows) = rows else { return };
+        let mut funded: HashSet<String> = HashSet::new();
+        let mut delta: BTreeMap<String, i64> = BTreeMap::new();
+        let mut touched: HashMap<String, Vec<Value>> = HashMap::new();
+        let mut unknown = vec![];
+        {
+            let model = self.model.lock().unwrap_or_else(|e| e.into_inner());
+            for r in &rows {
+                let (id, count): (i32, i32) = (r.get(0), r.get(1));
+                let note = |t: &mut HashMap<String, Vec<Value>>, a: &str, v: Value| {
+                    let e = t.entry(a.to_string()).or_default();
+                    if e.len() < 10 {
+                        e.push(v);
+                    }
+                };
+                match model.get(&id).and_then(Inserted::op) {
+                    Some(Op::Fund { iban }) => {
+                        note(
+                            &mut touched,
+                            &iban,
+                            json!({"id": id, "fund": INITIAL_FUNDING, "consumed": count}),
+                        );
+                        delta.entry(iban.clone()).or_default();
+                        funded.insert(iban);
+                    }
+                    Some(Op::Transfer { from, to, amount }) => {
+                        let moved = amount * count as i64;
+                        *delta.entry(from.clone()).or_default() -= moved;
+                        *delta.entry(to.clone()).or_default() += moved;
+                        let v = json!({"id": id, "from": from, "to": to, "amount": amount, "consumed": count});
+                        note(&mut touched, &from, v.clone());
+                        note(&mut touched, &to, v);
+                    }
+                    None => unknown.push(id),
+                }
+            }
+        }
+        let mut mismatches = vec![];
+        let ibans: HashSet<&String> = delta.keys().chain(actual.keys()).collect();
+        for iban in ibans {
+            let expected = delta.get(iban).map(|d| {
+                d + if funded.contains(iban) {
+                    INITIAL_FUNDING
+                } else {
+                    0
+                }
+            });
+            let got = actual.get(iban).copied();
+            let same = match (expected, got) {
+                (Some(e), Some(g)) => g.fract() == 0.0 && g as i64 == e,
+                (None, None) => true,
+                _ => false,
+            };
+            if !same {
+                mismatches.push(json!({"iban": iban, "expected": expected, "actual": got,
+                                       "funding_consumed": funded.contains(iban),
+                                       "records": touched.get(iban)}));
+            }
+        }
+        assert_sometimes!(
+            true,
+            "the balance replay check runs",
+            &json!({"accounts": actual.len()})
+        );
+        assert_always!(
+            mismatches.is_empty(),
+            "each account's balance matches the records consumed",
+            &json!({"count": mismatches.len(), "first": mismatches.iter().take(20).collect::<Vec<_>>(),
+                    "consumed_ids_not_in_model": unknown.iter().take(20).collect::<Vec<_>>()})
+        );
+    }
+
+    /// Reads both topics to their end in the quiet system and checks what
+    /// arrived.
+    fn audit_catch_up(&self) -> bool {
+        let (done, seen) = self
+            .audit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .catch_up(Duration::from_secs(60));
+        self.check_seen(&seen);
+        if !done {
+            log("eventually: the audit consumer did not reach the end of both topics in 60 s");
+        }
+        done
+    }
+
+    /// Asks the consumer for everything left on both topics, within the drain
+    /// window.
+    fn drain(self: &Arc<Self>) {
+        let start = Instant::now();
+        while start.elapsed() < DRAIN_WINDOW {
+            let seen = self
+                .audit
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .poll(Duration::from_millis(200), 5000);
+            self.check_seen(&seen);
+            let mut remaining = 0;
+            for mode in CONSUME_MODES {
+                let _reserve = self
+                    .consume_reserve
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let Ok(left) = self.unconsumed(&mode) else {
+                    continue;
+                };
+                remaining += left;
+                let ask = match self.available(&mode) {
+                    Ok(a) => a.min(100),
+                    Err(e) => {
+                        log(format!("eventually: drain of {}: {e}", mode.topic));
+                        continue;
+                    }
+                };
+                if ask > 0
+                    && self.consume(mode, ask).is_none()
+                    && self.consume_in_flight.load(Ordering::SeqCst) >= MAX_IN_FLIGHT
+                {
+                    log(format!(
+                        "eventually: drain of {} waits: {MAX_IN_FLIGHT} consume calls still outstanding",
+                        mode.topic
+                    ));
+                }
+            }
+            if remaining == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+
+    /// Waits for outstanding consume requests to return, up to `limit`.
+    fn wait_consumes(&self, limit: Duration) -> bool {
+        let end = Instant::now() + limit;
+        while self.consume_in_flight.load(Ordering::SeqCst) > 0 {
+            if Instant::now() > end {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        true
+    }
+
+    /// L2 and L3: with faults stopped, one small request to every produce mode
+    /// and every consume mode finishes within REQUEST_BOUND. A service that
+    /// answers HTTP can still be wedged behind its lock.
+    fn check_requests_complete(self: &Arc<Self>) {
+        let bounded = agent(REQUEST_BOUND);
+        for mode in PRODUCE_MODES {
+            // Give the request a record to send.
+            let k = self.next_account.fetch_add(1, Ordering::SeqCst);
+            let iban = format!("GB00LAST{k:014}");
+            let inserted = self.insert(&[(fund_record(&iban, "000000000", "LASTGBXXXXX"), FUND)]);
+            if inserted.is_ok() {
+                self.accounts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(iban);
+            }
+            let start = Instant::now();
+            let url = format!("{}/{}/{}/1", self.cfg.producer_url, mode.route, mode.topic);
+            let outcome = post(&bounded, &url);
+            log(format!(
+                "eventually: L2 {}: {outcome:?} in {:?}",
+                mode.route,
+                start.elapsed()
+            ));
+            let ok = matches!(outcome, Outcome::Ok);
+            let details = json!({"mode": mode.route, "outcome": format!("{outcome:?}"),
+                                 "secs": start.elapsed().as_secs_f64(), "insert": format!("{inserted:?}"),
+                                 "produce_in_flight": self.produce_in_flight.load(Ordering::SeqCst)});
+            match mode.idx {
+                0 => assert_always!(
+                    ok,
+                    "a produce request completes once faults stop: exactly_once_single",
+                    &details
+                ),
+                1 => assert_always!(
+                    ok,
+                    "a produce request completes once faults stop: exactly_once_batch",
+                    &details
+                ),
+                2 => assert_always!(
+                    ok,
+                    "a produce request completes once faults stop: atleast_once_single",
+                    &details
+                ),
+                _ => assert_always!(
+                    ok,
+                    "a produce request completes once faults stop: atleast_once_batch",
+                    &details
+                ),
+            }
+        }
+
+        // Let the at-least-once group commit, and the audit consumer see the
+        // new records, so `available` can count them.
+        std::thread::sleep(AUTO_COMMIT_INTERVAL + Duration::from_secs(1));
+        self.audit_catch_up();
+        for mode in CONSUME_MODES {
+            let avail = {
+                let _reserve = self
+                    .consume_reserve
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                self.available(&mode)
+            };
+            if !matches!(avail, Ok(a) if a > 0) {
+                log(format!(
+                    "eventually: L3 {} skipped, nothing to consume: {avail:?}",
+                    mode.route
+                ));
+                continue;
+            }
+            let start = Instant::now();
+            let url = format!("{}/{}/{}/1", self.cfg.consumer_url, mode.route, mode.topic);
+            let outcome = post(&bounded, &url);
+            log(format!(
+                "eventually: L3 {}: {outcome:?} in {:?}",
+                mode.route,
+                start.elapsed()
+            ));
+            let ok = matches!(outcome, Outcome::Ok);
+            let details = json!({"mode": mode.route, "outcome": format!("{outcome:?}"),
+                                 "secs": start.elapsed().as_secs_f64(),
+                                 "consume_in_flight": self.consume_in_flight.load(Ordering::SeqCst)});
+            if mode.idx == 0 {
+                assert_always!(
+                    ok,
+                    "a consume request completes once faults stop: exactly_once_pass_through_consumer",
+                    &details
+                );
+            } else {
+                assert_always!(
+                    ok,
+                    "a consume request completes once faults stop: atleast_once_pass_through_consumer",
+                    &details
+                );
+            }
+        }
     }
 
     fn produced_not_consumed(&self) -> Result<Vec<(i32, Option<String>)>, String> {
@@ -600,9 +1455,14 @@ impl Shared {
     // ---- eventually --------------------------------------------------------
 
     fn eventually(self: &Arc<Self>) {
-        let Ok(_guard) = self.eventually.try_lock() else { return };
+        let Ok(_guard) = self.eventually.try_lock() else {
+            return;
+        };
         self.quiescing.store(true, Ordering::SeqCst);
-        log(format!("eventually: starting after {:?} of workload", self.started.elapsed()));
+        log(format!(
+            "eventually: starting after {:?} of workload",
+            self.started.elapsed()
+        ));
 
         if let Ok(stop) = std::env::var("ANTITHESIS_STOP_FAULTS") {
             match std::process::Command::new(&stop).arg("3600").status() {
@@ -619,42 +1479,38 @@ impl Shared {
             &json!({"not_serving": down})
         );
         if down.is_empty() {
-            // Producing has stopped. Read everything left on both topics and then
-            // check that the consumer read every record the producer sent.
-            let start = Instant::now();
-            while start.elapsed() < DRAIN_WINDOW {
-                let mut remaining = 0;
-                for mode in CONSUME_MODES {
-                    let _reserve = self.consume_reserve.lock().unwrap_or_else(|e| e.into_inner());
-                    let Ok(left) = self.unconsumed(&mode) else { continue };
-                    remaining += left;
-                    let ask = (left - self.consume_requested[mode.idx].load(Ordering::SeqCst)).min(100);
-                    if ask > 0 && self.consume(mode, ask).is_none()
-                        && self.consume_in_flight.load(Ordering::SeqCst) >= MAX_IN_FLIGHT
-                    {
-                        log(format!(
-                            "eventually: drain of {} waits: {MAX_IN_FLIGHT} consume calls still outstanding",
-                            mode.topic
-                        ));
-                    }
-                }
-                if remaining == 0 {
-                    break;
-                }
-                std::thread::sleep(Duration::from_secs(1));
-            }
-            if let Ok(missing) = self.produced_not_consumed() {
-                assert_always!(
-                    missing.is_empty(),
-                    "Produced data matches consumed data after 30s of not producing and only consuming",
-                    &json!({"count": missing.len(),
-                            "first": missing.iter().take(50).map(|(id, t)| json!({"id": id, "producer_type": t})).collect::<Vec<_>>()})
-                );
-            }
+            // Producing has stopped. Read everything left on both topics, then
+            // check every guarantee in the quiet system.
+            let left: Vec<i64> = CONSUME_MODES
+                .iter()
+                .map(|m| self.unconsumed(m).unwrap_or(0))
+                .collect();
+            assert_sometimes!(
+                left[0] > 0 && left[1] > 0,
+                "the drain starts with records still on both topics",
+                &json!({"bankEO": left[0], "bankAO": left[1]})
+            );
+            self.drain();
+            // A consume request records each record before it applies it, so
+            // let outstanding requests finish before reading balances.
+            let consumes_done = self.wait_consumes(DRAIN_WINDOW);
+            let caught_up = self.audit_catch_up();
+            self.check_lost(caught_up);
             self.check_exactly_once();
+            self.check_audit_dupes();
             self.check_order();
+            self.check_kafka_order();
+            self.check_routing();
             self.check_balance();
             self.check_ibans();
+            if consumes_done {
+                self.check_replay();
+            } else {
+                log(
+                    "eventually: replay check skipped: consume requests still outstanding (see L3)",
+                );
+            }
+            self.check_requests_complete();
         }
         log("eventually: ending the timeline");
         std::process::exit(0);
@@ -668,6 +1524,10 @@ impl Shared {
 struct Driver {
     s: Arc<Shared>,
     eventually_enabled: bool,
+}
+
+fn fund_record(iban: &str, aba: &str, swift11: &str) -> Value {
+    json!({"iban": iban, "aba": aba, "swift11": swift11, "bank_country": "GB", "amount": INITIAL_FUNDING})
 }
 
 fn digits(tc: &TestCase, n: usize) -> String {
@@ -690,7 +1550,13 @@ impl Driver {
     fn insert_accounts(&self, tc: TestCase) {
         let n = tc.draw(gs::integers::<usize>().min_value(1).max_value(10));
         if self.s.quiescing.load(Ordering::SeqCst)
-            || self.s.accounts.lock().unwrap_or_else(|e| e.into_inner()).len() >= MAX_ACCOUNTS
+            || self
+                .s
+                .accounts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len()
+                >= MAX_ACCOUNTS
             || self.s.backlog().map_or(true, |b| b > MAX_BACKLOG)
         {
             return std::thread::sleep(IDLE);
@@ -701,47 +1567,64 @@ impl Driver {
             // The counter is used as the account number so no two IBANs match.
             let k = self.s.next_account.fetch_add(1, Ordering::SeqCst);
             let iban = format!("GB{}{}{:014}", digits(&tc, 2), letters(&tc, 4), k);
-            let data = json!({
-                "iban": iban,
-                "aba": digits(&tc, 9),
-                "swift11": format!("{}GB{}XXX", letters(&tc, 4), letters(&tc, 2)),
-                "bank_country": "GB",
-                "amount": INITIAL_FUNDING,
-            });
-            rows.push((data, "_banktest_fund_account"));
+            let swift = format!("{}GB{}XXX", letters(&tc, 4), letters(&tc, 2));
+            rows.push((fund_record(&iban, &digits(&tc, 9), &swift), FUND));
             ibans.push(iban);
         }
         if self.s.insert(&rows).is_ok() {
-            self.s.accounts.lock().unwrap_or_else(|e| e.into_inner()).extend(ibans);
+            self.s
+                .accounts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend(ibans);
         }
     }
 
-    /// Creates transfers between existing accounts. Some accounts may not have
+    /// Creates transfers between two different existing accounts (Q4:
+    /// self-transfers are not valid input). Some accounts may not have
     /// received their starting funds yet.
     #[rule(weight = 3)]
     fn insert_transfers(&self, tc: TestCase) {
-        let accounts = self.s.accounts.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if accounts.is_empty()
+        let accounts = self
+            .s
+            .accounts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if accounts.len() < 2
             || self.s.quiescing.load(Ordering::SeqCst)
             || self.s.backlog().map_or(true, |b| b > MAX_BACKLOG)
         {
             return std::thread::sleep(IDLE);
         }
         let n = tc.draw(gs::integers::<usize>().min_value(1).max_value(20));
-        let pick = |tc: &TestCase| -> String {
+        let pick = |tc: &TestCase| -> usize {
             // Pick the newest accounts more often because their starting funds
             // are the most likely to still be on the way.
             let recent = tc.draw(gs::weighted_booleans(0.3));
-            let lo = if recent { accounts.len().saturating_sub(10) } else { 0 };
-            let i = tc.draw(gs::integers::<usize>().min_value(lo).max_value(accounts.len() - 1));
-            accounts[i].clone()
+            let lo = if recent {
+                accounts.len().saturating_sub(10)
+            } else {
+                0
+            };
+            tc.draw(
+                gs::integers::<usize>()
+                    .min_value(lo)
+                    .max_value(accounts.len() - 1),
+            )
         };
         let rows: Vec<(Value, &'static str)> = (0..n)
             .map(|_| {
                 let from = pick(&tc);
-                let to = pick(&tc);
+                let mut to = pick(&tc);
+                if to == from {
+                    to = (from + 1) % accounts.len();
+                }
                 let amount = tc.draw(gs::integers::<i64>().min_value(0).max_value(99));
-                (json!({"from": from, "to": to, "amount": amount}), "_banktest_transaction")
+                (
+                    json!({"from": accounts[from], "to": accounts[to], "amount": amount}),
+                    TRANSFER,
+                )
             })
             .collect();
         let _ = self.s.insert(&rows);
@@ -766,12 +1649,19 @@ impl Driver {
         if self.s.quiescing.load(Ordering::SeqCst) {
             return;
         }
-        let _reserve = self.s.consume_reserve.lock().unwrap_or_else(|e| e.into_inner());
-        let left = match self.s.unconsumed(&mode) {
-            Ok(l) => l,
-            Err(e) => return log(format!("consume: counting unconsumed records: {e}")),
+        let _reserve = self
+            .s
+            .consume_reserve
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let avail = match self.s.available(&mode) {
+            Ok(a) => a,
+            Err(e) => {
+                drop(_reserve);
+                log(format!("consume: counting available records: {e}"));
+                return std::thread::sleep(IDLE);
+            }
         };
-        let avail = left - self.s.consume_requested[mode.idx].load(Ordering::SeqCst);
         if avail <= 0 {
             drop(_reserve);
             return std::thread::sleep(IDLE);
@@ -802,11 +1692,39 @@ impl Driver {
         self.s.check_ibans();
     }
 
+    #[rule(weight = 3)]
+    fn audit(&self, _: TestCase) {
+        self.s.audit();
+    }
+
+    #[rule]
+    fn check_kafka_order(&self, _: TestCase) {
+        self.s.check_kafka_order();
+    }
+
+    #[rule]
+    fn check_offsets(&self, _: TestCase) {
+        self.s.check_offsets();
+    }
+
+    #[rule]
+    fn check_routing(&self, _: TestCase) {
+        self.s.check_routing();
+    }
+
+    #[rule]
+    fn check_exploration(&self, _: TestCase) {
+        self.s.check_exploration();
+    }
+
     #[rule]
     fn eventually(&self, tc: TestCase) {
         let calls = self.s.eventually_calls.fetch_add(1, Ordering::Relaxed) + 1;
         if calls % 1000 == 0 {
-            log(format!("{calls} eventually-rule calls after {:?}", self.s.started.elapsed()));
+            log(format!(
+                "{calls} eventually-rule calls after {:?}",
+                self.s.started.elapsed()
+            ));
         }
         if self.eventually_enabled && tc.draw(gs::weighted_booleans(0.001)) {
             self.s.eventually();
@@ -820,13 +1738,27 @@ fn main(tc: TestCase) {
     let s = SHARED
         .get_or_init(|| {
             let cfg = Config::from_env();
+            let brokers = cfg.kafka.join(",");
+            // Creating a Kafka client doesn't connect, so this works before the
+            // brokers are up.
+            let audit = kafka::Audit::new(&brokers).expect("audit consumer");
+            let groups = kafka::Groups::new(&brokers).expect("group observer");
             Arc::new(Shared {
-                pg: Pg { conn: cfg.pg.clone(), pool: Mutex::new(vec![]) },
+                pg: Pg {
+                    conn: cfg.pg.clone(),
+                    pool: Mutex::new(vec![]),
+                },
                 cfg,
                 quick: agent(Duration::from_secs(5)),
                 slow: agent(REQUEST_TIMEOUT),
                 accounts: Mutex::new(vec![]),
                 next_account: AtomicI64::new(0),
+                model: Mutex::new(BTreeMap::new()),
+                next_id: AtomicI32::new(1),
+                audit: Mutex::new(audit),
+                groups: Mutex::new(groups),
+                produce_failed_last: Default::default(),
+                seen_transfer_before_fund: AtomicBool::new(false),
                 produce_in_flight: AtomicUsize::new(0),
                 consume_in_flight: AtomicUsize::new(0),
                 consume_requested: [AtomicI64::new(0), AtomicI64::new(0)],
@@ -843,6 +1775,7 @@ fn main(tc: TestCase) {
     // Antithesis that setup is complete.
     s.wait_ready(None);
     s.create_schema();
+    s.create_topics();
     lifecycle::setup_complete(&json!({"message": "data-streaming pipeline ready"}));
     log("setup complete; waiting for /workload-active");
     while !std::path::Path::new("/workload-active").exists() {
@@ -854,7 +1787,10 @@ fn main(tc: TestCase) {
     // EVENTUALLY_DISABLED turns the final check off for local runs.
     // EVENTUALLY_AFTER_SECS runs it once after that many seconds.
     let eventually_enabled = std::env::var("EVENTUALLY_DISABLED").map_or(true, |v| v.is_empty());
-    if let Some(secs) = std::env::var("EVENTUALLY_AFTER_SECS").ok().and_then(|v| v.parse().ok()) {
+    if let Some(secs) = std::env::var("EVENTUALLY_AFTER_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
         let s2 = s.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs(secs));
@@ -862,9 +1798,12 @@ fn main(tc: TestCase) {
         });
     }
 
-    machine(Driver { s, eventually_enabled })
-        .steps(i64::MAX)
-        .min_concurrency(2)
-        .max_concurrency(6)
-        .run_concurrent(tc);
+    machine(Driver {
+        s,
+        eventually_enabled,
+    })
+    .steps(i64::MAX)
+    .min_concurrency(2)
+    .max_concurrency(6)
+    .run_concurrent(tc);
 }

@@ -381,26 +381,46 @@ if they are ever touched:
    join SUT groups `1` or `2`. It also should not slow the brokers enough to
    change the bugs found. Poll it on a modest cadence.
 
-## 6. Questions for you
+## 6. Decisions (were open questions)
 
-- **Q1. Which workload gets these properties?** The hegel driver
-  (`antithesis/streaming`), or a new driver? The test-composer scripts are
-  awkward for a stateful model and an audit consumer.
-- **Q2. Known bugs.** The code paths named under "Risk in the code" are real
-  bugs. Keep them as demo material, or fix the SUT so the properties can catch
-  new bugs? My default is to keep them.
-- **Q3. Overdraft.** Is a negative balance a bug (then add
-  `assert_always(balance >= 0)`) or allowed (then only the exploration
-  assertion)?
-- **Q4. Self-transfers.** Are they valid input? If not, the driver stops
-  generating them. If they are, the only way to see them dropped is the T2 log
-  check.
-- **Q5. Coverage instrumentation.** The current images build with
-  `antithesis_instrumentation`, and Kafka's jars are cataloged. Keep that, as a
-  build change rather than a source change, or also show a run on
-  uninstrumented images?
-- **Q6. Topic setup.** Keep the auto-created topics, probably RF=1, or have the
-  driver create them with RF=3 during setup?
+Answered on 2026-12-14:
+
+- **Q1. Workload:** extend the hegel driver (`antithesis/streaming/driver`).
+- **Q2. Known bugs:** keep them in the SUT as demo material.
+- **Q3. Overdraft:** allowed. A negative balance is legitimate, for example
+  after a refund, so it gets only the exploration assertion
+  (`an account balance goes negative`), never an `always`.
+- **Q4. Self-transfers:** not valid input. The driver no longer generates
+  them, so the B3 blind spot doesn't arise and no T2 log check is needed.
+- **Q5. Coverage instrumentation:** keep the instrumented images.
+- **Q6. Topics:** the driver creates `bankEO` and `bankAO` during setup,
+  1 partition each, RF=3, `min.insync.replicas=2`, through the admin client.
+  The transaction state log keeps Kafka's defaults (RF=3, min.isr=2), which
+  three brokers satisfy.
+
+Implementation choices made while writing the driver:
+
+- **Driver-assigned ids.** The driver inserts rows with ids it picks itself
+  (`OVERRIDING SYSTEM VALUE`), so it knows every id and payload *before* the
+  insert commits. An insert whose outcome is unknown is kept in the model as
+  "maybe inserted", which keeps S4, S5, B2m and B4 free of false alarms.
+- **B4 uses the simpler variant** (§3): expected balance =
+  1000 if the account's funding record was consumed, plus
+  `Σ incoming − Σ outgoing` over consumed transfers, counted
+  `consumed_count` times. That is the bank's promise, not a replay of the
+  code, so a fund lost behind an earlier transfer (finding 2) fails B4.
+- **Consume requests are sized from Kafka as well as Postgres.** A consume
+  asks for at most `min(unconsumed rows, records the audit consumer has seen
+  at or after the group's committed offset)`. That keeps a lost record from
+  turning into a blocked consumer that the driver caused.
+- **Rebalance detection** watches each group's state and member list with
+  `ListGroups`. The coordinator isn't visible to the client library, so the
+  assertion is `a consumer group rebalances`.
+- **S2k and S6 and the commit-then-mark gap.** A row sent to `bankEO`, left
+  unmarked by a crash and then sent again by an at-least-once request has
+  `producer_type` from the second send. S2k only checks records whose
+  `producer_type` is exactly-once and that appear once in `bankEO`. S6 does
+  report such a row, as a symptom of the same gap.
 
 ## 7. Suggested first batch
 
